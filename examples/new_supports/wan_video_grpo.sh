@@ -3,6 +3,7 @@
 set -x
 
 export PYTHONUNBUFFERED=1
+export ENABLE_PROFILER=0
 
 MODEL_PATH=Wan-AI/Wan2.1-T2V-1.3B-Diffusers
 

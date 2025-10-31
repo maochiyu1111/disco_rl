@@ -150,6 +150,7 @@ class WanRollout(BaseRollout):
         self,
         model_path: str,
         config: RolloutConfig,
+        para_type = None,
     ):
         """A diffusion rollout based on Wan2.1-T2V-1.3B
 
@@ -168,7 +169,7 @@ class WanRollout(BaseRollout):
             raise ValueError("max_num_batched_tokens should be greater than prompt_length + response_length.")
         self.pipeline = WanPipeline.from_pretrained(
             model_path,
-            torch_dtype=torch.bfloat16,
+            torch_dtype=para_type if para_type is not None else torch.bfloat16,
             device_map="balanced",
         )
         # freeze parameters of models to save more memory
@@ -195,6 +196,10 @@ class WanRollout(BaseRollout):
         # print("*** rollout prompt_embeds ***", prompt_embeds.shape)
         # sample
         # with autocast():
+        """
+        if isinstance(self.pipeline, WanTransformer3DModel):
+            print("Using WanTransformer3DModel for rollout generation.")
+        """
         with torch.no_grad():
             videos, latents, log_probs, kls = wan_pipeline_with_logprob(
                 self.pipeline,

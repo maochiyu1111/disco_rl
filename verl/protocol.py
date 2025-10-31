@@ -574,7 +574,10 @@ class DataProto:
         Returns:
             List[DataProto]: a list of DataProto after splitting
         """
+        print("len(self):", len(self))
+        print("split_size:", split_size)
         chunks = len(self) // split_size
+        print("chunks:", chunks)
         return self.chunk(chunks)
 
     @staticmethod

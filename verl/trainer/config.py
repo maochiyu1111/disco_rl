@@ -149,6 +149,10 @@ class TrainerConfig:
     """load checkpoint path"""
     diffusion: bool = False
     """whether to use diffusion trainer"""
+    nnodes_slow: int = 1
+    """number of slow nodes for training"""
+    nnodes_fast: int = 1
+    """number of fast nodes for training"""
 
     def post_init(self):
         if self.save_checkpoint_path is None:

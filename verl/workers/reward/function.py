@@ -111,7 +111,9 @@ class SequentialFunctionRewardManager(FunctionRewardManager):
 class BatchFunctionRewardManager(FunctionRewardManager):
     reward_fn: BatchRewardFunction
 
-    def compute_reward(self, data: DataProto) -> Tuple[torch.Tensor, Dict[str, List[float]]]:
+    def compute_reward(self, data) -> Tuple[torch.Tensor, Dict[str, List[float]]]:
+        if hasattr(data, "get"):
+            data = data.get()
         if self.diffusion:
             # For diffusion, return a single value tensor
             reward_inputs = []

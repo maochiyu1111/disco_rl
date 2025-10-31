@@ -7,7 +7,7 @@ data:
   image_dir: null
   max_prompt_length: 2048
   max_response_length: 2048
-  rollout_batch_size: 2  # equivalent to verl's data.train_batch_size
+  rollout_batch_size: 3  # equivalent to verl's data.train_batch_size
   mini_rollout_batch_size: null  # equivalent to verl's data.gen_batch_size
   val_batch_size: 2
   format_prompt: ./examples/format_prompt/math.jinja
@@ -85,8 +85,8 @@ worker:
     guidance_scale: 4.5
     scheduler: stabilityai/stable-diffusion-3.5-medium
     fsdp:
-      enable_full_shard: true
-      enable_cpu_offload: true  # true: more CPU memory; false: more GPU memory
+      enable_full_shard: false
+      enable_cpu_offload: false  # true: more CPU memory; false: more GPU memory
       enable_rank0_init: true
     offload:
       offload_params: false
@@ -103,7 +103,7 @@ trainer:
   experiment_name: sd3_5_medium_math_grpo
   logger: ["console", "wandb"]
   nnodes: 1
-  n_gpus_per_node: 8
+  n_gpus_per_node: 4
   max_try_make_batch: 20  # -1 means no limit
   val_freq: -1 # -1 to disable
   val_before_train: false

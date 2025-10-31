@@ -14,7 +14,7 @@
 # limitations under the License.
 
 import json
-
+import wandb
 import ray
 from omegaconf import OmegaConf
 
@@ -56,16 +56,20 @@ class Runner:
         # define worker classes
         ray_worker_group_cls = RayWorkerGroup
         role_worker_mapping = {
-            Role.ActorRolloutRef: ray.remote(FSDPWorker),
+            Role.RolloutRef: ray.remote(FSDPWorker),
+            Role.Actor: ray.remote(FSDPWorker),
             Role.Critic: ray.remote(FSDPWorker),
         }
-        global_pool_id = "global_pool"
+        #global_pool_id = "global_pool"
         resource_pool_spec = {
-            global_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
+            #global_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
+            "pool_fast": [config.trainer.n_gpus_per_node] * config.trainer.nnodes_fast,
+            "pool_slow": [config.trainer.n_gpus_per_node] * config.trainer.nnodes_slow,
         }
         mapping = {
-            Role.ActorRolloutRef: global_pool_id,
-            Role.Critic: global_pool_id,
+            Role.RolloutRef: "pool_fast",
+            Role.Critic: "pool_slow",
+            Role.Actor: "pool_slow",
         }
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=mapping)
 
@@ -95,10 +99,13 @@ class Runner:
             val_reward_fn=val_reward_fn,
         )
         trainer.init_workers()
-        trainer.fit()
+        trainer.fit_pipelined_single_window_disco()
+        #trainer.fit()
 
 
 def main():
+
+    wandb.login(key="512387f8c9a7778c2fd35046d78359067f5029f3")
     cli_args = OmegaConf.from_cli()
     default_config = OmegaConf.structured(PPOConfig())
 

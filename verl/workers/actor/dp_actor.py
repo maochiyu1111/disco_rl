@@ -669,7 +669,7 @@ class DataParallelPPOActor(BasePPOActor):
         # Split to make minibatch iterator for updating the actor
         # See PPO paper for details. https://arxiv.org/abs/1707.06347
         mini_batches = data.select(select_keys, non_tensor_select_keys).split(self.config.global_batch_size_per_device)
-
+        print("Number of mini_batches: ", len(mini_batches))
         metrics = defaultdict(list)
         for _ in range(self.config.ppo_epochs):
             if self.rank == 0:
@@ -679,10 +679,12 @@ class DataParallelPPOActor(BasePPOActor):
                 gradient_accumulation = (
                     self.config.global_batch_size_per_device // self.config.micro_batch_size_per_device_for_update
                 )
+                
                 micro_batches = mini_batch.split(self.config.micro_batch_size_per_device_for_update)
+                print("Number of micro_batches: ", len(micro_batches))
                 if self.rank == 0:
                     micro_batches = tqdm(micro_batches, desc="Update policy", position=2)
-
+                
                 for micro_batch in micro_batches:
                     model_inputs = {**micro_batch.batch, **micro_batch.non_tensor_batch}
                     old_log_probs = model_inputs["old_log_probs"]
@@ -691,7 +693,7 @@ class DataParallelPPOActor(BasePPOActor):
 
                     # all return: (bsz, response_length)
                     log_probs, prev_sample_mean = self._forward_micro_batch(model_inputs, temperature=temperature)
-
+                    
                     pg_loss, pg_metrics = compute_policy_loss(
                         old_log_probs=old_log_probs,
                         log_probs=log_probs,

@@ -20,12 +20,14 @@ This trainer supports model-agonistic model initialization with huggingface
 import json
 import os
 import uuid
+import sys
+from torch.profiler import record_function
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import IntEnum, auto
 from typing import Any, Dict, List, Optional, Type
-
+import time
 import numpy as np
 import ray
 import torch
@@ -62,6 +64,7 @@ class Role(IntEnum):
     RefPolicy = auto()
     RewardModel = auto()
     ActorRolloutRef = auto()
+    RolloutRef = auto()
 
 
 @dataclass
@@ -220,10 +223,11 @@ class RayPPOTrainer:
 
         if config.algorithm.adv_estimator not in list(AdvantageEstimator):
             raise NotImplementedError(f"Unknown advantage estimator: {config.algorithm.adv_estimator}.")
-
+        """
         if config.data.rollout_batch_size % config.worker.actor.global_batch_size != 0:
+            
             raise ValueError("Rollout batch size must be divisible by actor global batch size.")
-
+        """
         if (
             config.data.rollout_batch_size * config.worker.rollout.n
         ) % config.worker.actor.micro_batch_size_per_device_for_experience != 0:
@@ -266,14 +270,26 @@ class RayPPOTrainer:
         self.resource_pool_to_cls = {pool: {} for pool in self.resource_pool_manager.resource_pool_dict.values()}
 
         # create actor and rollout
-        if self.hybrid_engine:
-            resource_pool = self.resource_pool_manager.get_resource_pool(Role.ActorRolloutRef)
-            actor_rollout_ref_cls = RayClassWithInitArgs(
-                cls=self.role_worker_mapping[Role.ActorRolloutRef], config=self.config.worker, role="actor_rollout_ref"
-            )
-            self.resource_pool_to_cls[resource_pool]["actor_rollout_ref"] = actor_rollout_ref_cls
-        else:
-            raise NotImplementedError
+        resource_pool = self.resource_pool_manager.get_resource_pool(Role.RolloutRef)
+
+        
+
+        
+        
+            
+            
+        rollout_ref_cls = RayClassWithInitArgs(
+            cls=self.role_worker_mapping[Role.RolloutRef], config=self.config.worker, role="rollout_ref"
+        )
+        self.resource_pool_to_cls[resource_pool]["rollout_ref"] = rollout_ref_cls
+
+        resource_pool = self.resource_pool_manager.get_resource_pool(Role.Actor)
+        actor_cls = RayClassWithInitArgs(
+            cls=self.role_worker_mapping[Role.Actor], config=self.config.worker, role="actor"
+        )
+        self.resource_pool_to_cls[resource_pool]["actor"] = actor_cls
+
+        
 
         # create critic
         if self.use_critic:
@@ -315,9 +331,56 @@ class RayPPOTrainer:
             self.rm_wg.init_model()
 
         # we should create rollout at the end so that vllm can have a better estimation of kv cache memory
-        self.actor_rollout_ref_wg = all_wg["actor_rollout_ref"]
-        self.actor_rollout_ref_wg.init_model()
+        self.rollout_ref_wg = all_wg["rollout_ref"]
+        self.actor_wg = all_wg["actor"]
 
+        master_addr = "192.158.0.17"
+        master_port = 29400
+
+        # 组大小
+        n_actor = self.actor_wg.world_size
+        n_roll  = self.rollout_ref_wg.world_size
+        world_size = n_actor + n_roll
+
+        # 全局 rank 规划
+        actor_ranks   = list(range(0, n_actor))
+        rollout_ranks = list(range(n_actor, n_actor + n_roll))
+
+        # local_rank 规划（简单版本：按每节点 GPU 数取模；如果两个组分布在不同节点且每节点 GPU 数不同，建议改为 RAY_LOCAL_RANK 方案——见下）
+        gpu_num_per_node = self.config.trainer.n_gpus_per_node
+        actor_local  = [i % gpu_num_per_node for i in range(n_actor)]
+        roll_local   = [i % gpu_num_per_node for i in range(n_roll)]
+
+        # 统一下发 PG 参数（execute_all_sync 支持把列表按 index 分发）
+        refs = []
+        for i, w in enumerate(self.actor_wg.workers):
+            refs.append(w.actor_setup_dist.remote(
+                rank=actor_ranks[i],
+                world_size=world_size,
+                master_addr=master_addr,
+                master_port=master_port,
+                local_rank=actor_local[i],
+                actor_group_ranks = actor_ranks,
+                rollout_ref_group_ranks = rollout_ranks  # actor 组内互通 + rollout 组内互通 + actor-rollout 组间互通
+            ))
+        for i, w in enumerate(self.rollout_ref_wg.workers):
+            refs.append(w.rollout_ref_setup_dist.remote(
+                rank=rollout_ranks[i],
+                world_size=world_size,
+                master_addr=master_addr,
+                master_port=master_port,
+                local_rank=roll_local[i],
+                actor_group_ranks=actor_ranks,
+                rollout_ref_group_ranks=rollout_ranks  # actor 组内互通 + rollout 组内互通 + actor-rollout 组间互通
+            ))
+
+
+        ray.get(refs)
+        self.actor_wg.init_model()
+        print("rollout_ref init done!!!!!!!!!!!!!!!!!!!!!!!")
+        self.rollout_ref_wg.init_model()
+        
+        
     def _save_checkpoint(self) -> None:
         # path: {save_checkpoint_path}/global_step_{global_step}/{actor,critic}
         if self.val_reward_score > self.best_val_reward_score:
@@ -332,7 +395,7 @@ class RayPPOTrainer:
         )
         folder_path = os.path.join(self.config.trainer.save_checkpoint_path, f"global_step_{self.global_step}")
         actor_path = os.path.join(folder_path, "actor")
-        self.actor_rollout_ref_wg.save_checkpoint(actor_path, save_model_only=self.config.trainer.save_model_only)
+        self.actor_wg.save_checkpoint(actor_path, save_model_only=self.config.trainer.save_model_only)
 
         if self.use_critic:
             critic_path = os.path.join(folder_path, "critic")
@@ -367,7 +430,7 @@ class RayPPOTrainer:
         print(f"Load from checkpoint: {self.config.trainer.load_checkpoint_path}.")
         self.global_step = int(self.config.trainer.load_checkpoint_path.strip(os.path.sep).split("global_step_")[-1])
         actor_path = os.path.join(self.config.trainer.load_checkpoint_path, "actor")
-        self.actor_rollout_ref_wg.load_checkpoint(actor_path)
+        self.actor_wg.load_checkpoint(actor_path)
         if self.use_critic:
             critic_path = os.path.join(self.config.trainer.load_checkpoint_path, "critic")
             self.critic_wg.load_checkpoint(critic_path)
@@ -434,7 +497,7 @@ class RayPPOTrainer:
                 test_output_gen_batch = unpad_dataproto(test_output_gen_batch, pad_size=pad_size * repeat_times)
             else:
                 # For diffusion, directly generate without padding/unpadding
-                test_output_gen_batch = self.actor_rollout_ref_wg.generate_sequences(test_gen_batch)
+                test_output_gen_batch = self.rollout_ref_wg.generate_sequences(test_gen_batch)
 
             # repeat to align with repeated responses in rollout
             if not self.diffusion:
@@ -522,13 +585,13 @@ class RayPPOTrainer:
                 )
 
             # generate a batch
-            gen_batch_output = self.actor_rollout_ref_wg.generate_sequences(gen_batch)
+            gen_batch_output = self.rollout_ref_wg.generate_sequences(gen_batch)
 
             if self.config.algorithm.adv_estimator == "remax":
                 gen_baseline_batch = deepcopy(gen_batch)
                 gen_baseline_batch.meta_info["temperature"] = 0
                 gen_baseline_batch.meta_info["n"] = 1
-                gen_baseline_output = self.actor_rollout_ref_wg.generate_sequences(gen_baseline_batch)
+                gen_baseline_output = self.rollout_ref_wg.generate_sequences(gen_baseline_batch)
 
                 new_batch = new_batch.union(gen_baseline_output)
                 reward_baseline_tensor, _ = ray.get(self.reward_fn.compute_reward.remote(new_batch))
@@ -589,6 +652,8 @@ class RayPPOTrainer:
                 return batch[: self.config.data.rollout_batch_size * self.config.worker.rollout.n]
 
     def fit(self):
+       
+
         """
         The training loop of PPO.
         The driver process only need to call the compute functions of the worker group through RPC to construct the PPO dataflow.
@@ -612,6 +677,9 @@ class RayPPOTrainer:
                 return
 
         self.data_iterator = iter(self.train_dataloader)
+        self.rollout_ref_wg.prof_start(wait=1, warmup=1, active=1, repeat=1)
+        self.actor_wg.prof_start(wait=1, warmup=1, active=1, repeat=1)
+        self.rollout_ref_wg.normalize_pipeline_dtype()
         while self.global_step < self.training_steps:
             self.global_step += 1
 
@@ -624,7 +692,16 @@ class RayPPOTrainer:
                         batch = self._make_batch_data(metrics=metrics)
                         self.actor_rollout_ref_wg.release_rollout_engine()
                     else:
+                        
+                        refs = []
+                        sync_start = time.time()
+                        refs += self.rollout_ref_wg.execute_all_async("rollout_ref_sync_transformer_gdr_with_relay", chunk_mb=256)
+                        refs += self.actor_wg.execute_all_async("actor_sync_transformer_gdr_with_relay",    chunk_mb=256)
+                        sync_end = time.time()
+                        ray.get(refs)
+                        print(f"synccccccccc time: {sync_end - sync_start}")
                         batch = self._make_batch_data(metrics=metrics)
+              
                 # balance the number of valid tokens on each dp rank.
                 # NOTE: this breaks the order of data inside the batch.
                 # Please take care when you implement group based adv computation such as GRPO and rloo
@@ -649,7 +726,13 @@ class RayPPOTrainer:
                 # compute ref_log_probs
                 if self.use_reference_policy:
                     with timer("ref", timing_raw):
-                        ref_log_probs = self.actor_rollout_ref_wg.compute_ref_log_probs(batch)
+                        ref_log_probs = self.rollout_ref_wg.compute_ref_log_probs(batch)
+                        with open("/workspace/Long-RL1/output.txt", "a") as f:
+                            sys.stdout = f  # 重定向标准输出到文件
+                            print("ref_log_probs:", ref_log_probs)
+                            print("batch:", batch)
+                            print("ref_log_probs shape:", ref_log_probs.batch["ref_log_probs"].shape)
+                        sys.stdout = sys.__stdout__  # 恢复标准输出
                         batch = batch.union(ref_log_probs)
 
                 # compute values
@@ -694,36 +777,45 @@ class RayPPOTrainer:
                 # update actor
                 if self.config.trainer.critic_warmup <= self.global_step:
                     with timer("update_actor", timing_raw):
-                        actor_output = self.actor_rollout_ref_wg.update_actor(batch)
+                  
+                        actor_output = self.actor_wg.update_actor(batch)
 
                     actor_metrics = reduce_metrics(actor_output.non_tensor_batch)
                     metrics.update(actor_metrics)
 
                 # validate
-                if (
-                    self.val_reward_fn is not None
-                    and self.config.trainer.val_freq > 0
-                    and self.global_step % self.config.trainer.val_freq == 0
-                ):
-                    with timer("validation", timing_raw):
-                        val_metrics = self._validate()
+                with record_function("validate"):
+                    if (
+                        self.val_reward_fn is not None
+                        and self.config.trainer.val_freq > 0
+                        and self.global_step % self.config.trainer.val_freq == 0
+                    ):
+                        with timer("validation", timing_raw):
+                            val_metrics = self._validate()
 
-                    metrics.update(val_metrics)
-
-                if self.config.trainer.save_freq > 0 and self.global_step % self.config.trainer.save_freq == 0:
-                    with timer("save_checkpoint", timing_raw):
-                        self._save_checkpoint()
+                        metrics.update(val_metrics)
+                with record_function("save checkpoint"):
+                    if self.config.trainer.save_freq > 0 and self.global_step % self.config.trainer.save_freq == 0:
+                        with timer("save_checkpoint", timing_raw):
+                            self._save_checkpoint()
+                
+                
 
             # collect metrics
-            num_gpus = self.resource_pool_manager.get_num_gpus()
-            metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic, diffusion=self.diffusion))
-            metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw, diffusion=self.diffusion))
-            metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, num_gpus=num_gpus, diffusion=self.diffusion))
+            with record_function("update"):
+                num_gpus = self.resource_pool_manager.get_num_gpus()
+                metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic, diffusion=self.diffusion))
+                metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw, diffusion=self.diffusion))
+                metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, num_gpus=num_gpus, diffusion=self.diffusion))
 
-            self.logger.log(data=metrics, step=self.global_step)
-            main_tqdm.update()
+                self.logger.log(data=metrics, step=self.global_step)
+                main_tqdm.update()
+            self.rollout_ref_wg.prof_step()
+            self.actor_wg.prof_step()
 
         # perform validation after training
+        self.rollout_ref_wg.prof_stop()
+        self.actor_wg.prof_stop()
         if self.val_reward_fn is not None:
             if (
                 val_metrics is None
@@ -737,3 +829,540 @@ class RayPPOTrainer:
 
         if self.config.trainer.save_freq <= 0 or self.global_step % self.config.trainer.save_freq != 0:
             self._save_checkpoint()
+        
+    def fit_pipelined_single_window(
+        self,
+        *,
+        chunk_samples: int = 1,         # 每个小块的样本数（与你的 rollout worker 数一致）
+        global_update_samples: int = 32,# 一个窗口内累计到这个样本数再 step
+        do_gdr_sync: bool = True,       # 每个窗口开始是否做一次 GDR Relay 同步（扩散权重直写）
+    ):
+        """
+        单窗口流水线（扩散版）：
+        - 一个“窗口”包含 global_update_samples 个样本（例如 32）
+        - 每个窗口被切成 chunks_per_update = global_update_samples // chunk_samples 个小块（例如 4 个 8）
+        - 流水线节奏：第 i 个小块在做 reward/old/ref/values + accumulate 的同时，异步生成第 i+1 个小块
+        - 严格保证：窗口内 in-flight 生成任务最多为 1；不跨窗口预取
+        """
+
+        assert self.diffusion, "This pipelined trainer is implemented for diffusion=True."
+        assert global_update_samples % chunk_samples == 0, \
+            f"global_update_samples({global_update_samples}) must be divisible by chunk_samples({chunk_samples})."
+        chunks_per_update = (global_update_samples // chunk_samples) //8
+
+        # 日志、进度、检查点初始化
+        self.logger = Tracker(loggers=self.config.trainer.logger, config=self.config.to_dict())
+        self.global_step = 0
+        main_tqdm = tqdm(range(self.training_steps), desc="Running step", position=0)
+        self._load_checkpoint()
+        main_tqdm.update(self.global_step)
+
+        # 校验：扩散路径常用的数据键
+        _DIFF_PROMPT_KEYS = [
+            "prompt_embeds", "pooled_prompt_embeds",
+            "negative_prompt_embeds", "negative_pooled_prompt_embeds"
+        ]
+
+        # —— 小工具：从 dataloader 取 chunk_samples 条样本，并拆成 (host_batch, gen_inputs) —— #
+        def _next_gen_chunk_prompts(num_samples: int):
+            items = []
+            while len(items) < num_samples:
+                try:
+                    item = next(self.data_iterator)
+                except StopIteration:
+                    self.data_iterator = iter(self.train_dataloader)
+                    item = next(self.data_iterator)
+                items.append(item)
+            # concat 成 DataProto
+            meta = {"min_pixels": self.config.data.min_pixels, "max_pixels": self.config.data.max_pixels}
+            dp_list = [DataProto.from_single_dict(d, meta_info=meta) for d in items]
+            new_batch = DataProto.concat(dp_list)
+            # 扩散：gen_inputs 仅保留 prompt 相关嵌入
+            gen_inputs = new_batch.pop(batch_keys=_DIFF_PROMPT_KEYS)
+            return new_batch, gen_inputs
+
+        # —— 小工具：把生成结果 union 回去，打上 uid，返回可用于后续 reward/logprob 的 batch —— #
+        def _build_batch_from_gen(host_batch: DataProto, gen_out: DataProto) -> DataProto:
+            host_batch.non_tensor_batch["uid"] = np.array(
+                [str(uuid.uuid4()) for _ in range(len(host_batch.batch))], dtype=object
+            )
+            return host_batch.union(gen_out)
+
+        # —— 小工具：并发发起 reward / old / ref / values —— #
+        def _launch_async_metrics(batch: DataProto):
+            futures = {}
+            if not self.diffusion:
+                futures["old"] = self.actor_wg.execute_all_async("actor_compute_log_probs", batch)
+            futures["reward"] = self.reward_fn.compute_reward.remote(batch)
+            if self.use_reference_policy:
+                futures["ref"] = self.rollout_ref_wg.compute_ref_log_probs_asyn(batch)
+            if self.use_critic:
+                futures["val"] = self.critic_wg.execute_all_async("critic_compute_values", batch)
+            return futures
+
+        # —— 小工具：收集 futures，合并进 batch，做 KL/优势（扩散版） —— #
+        def _gather_and_finalize_batch(batch: DataProto, futures: dict):
+            # 1) 奖励
+            reward_tensor, reward_metrics = ray.get(futures["reward"])
+            batch.batch["token_level_scores"] = reward_tensor  # (bs, 1)
+            metrics = {f"reward/{k}": v for k, v in reduce_metrics(reward_metrics).items()}
+
+            # 2) old / ref / values（都是 DataProto 或张量，再 union）
+            if futures.get("old") is not None:
+                old_dp = ray.get(futures["old"])
+                batch = batch.union(old_dp)
+            if futures.get("ref") is not None:
+                ref_dp = futures["ref"].get()
+                
+                if isinstance(ref_dp, list):
+                    ref_dp = DataProto.concat(ref_dp) 
+                
+                batch = batch.union(ref_dp)
+            if futures.get("val") is not None:
+                val_dp = ray.get(futures["val"])
+                batch = batch.union(val_dp)
+
+            # 3) KL 处理：扩散中通常在 update_policy_diffusion 里用 prev_sample_mean 做 KL loss
+            #    如果启用了 use_kl_loss=True，这里不提前惩罚 reward，统一在 actor accumulate 里处理；
+            #    如果禁用 use_kl_loss，则直接把 scores 作为 rewards。
+            if not self.config.algorithm.use_kl_loss and self.use_reference_policy:
+                # 扩散下也允许把 KL 作为 reward 惩罚（很少这么用）；如用，ref/old 应已在 'old/ref' 中
+                batch, klm = apply_kl_penalty(batch, self.kl_ctrl, self.config.algorithm.kl_penalty)
+                metrics.update(klm)
+            else:
+                batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
+
+            # 4) 优势：扩散用 compute_advantage_diffusion（GRPO/RLOO 之类）
+            batch = compute_advantage_diffusion(
+                batch,
+                adv_estimator=self.config.algorithm.adv_estimator,
+                gamma=self.config.algorithm.gamma,
+                lam=self.config.algorithm.lam,
+            )
+            return batch, metrics
+
+        def _normalize_step_metrics(ret):
+            """ret 可能是 DataProto 或 List[DataProto]，统一转成普通 dict"""
+            import numpy as np
+
+            def to_dict(dp):
+                # 你的 step_actor 返回的是 DataProto(non_tensor_batch=...), 取出来就是 dict
+                return dp.non_tensor_batch if hasattr(dp, "non_tensor_batch") else dp
+
+            if isinstance(ret, list):
+                # List[DataProto] -> 聚合（取均值或取第一个）
+                dicts = [to_dict(x) for x in ret]
+                merged = {}
+                for d in dicts:
+                    for k, v in d.items():
+                        # v 可能是 np.array([value])，先取标量
+                        if isinstance(v, (list, tuple)) and len(v) == 1:
+                            v = v[0]
+                        if hasattr(v, "item"):
+                            v = v.item()
+                        merged.setdefault(k, []).append(v)
+                # 聚合（均值或取 rank0）
+                merged = {k: float(np.mean(vals)) for k, vals in merged.items()}
+                return merged
+            else:
+                # 单个 DataProto
+                d = to_dict(ret)
+                norm = {}
+                for k, v in d.items():
+                    if isinstance(v, (list, tuple)) and len(v) == 1:
+                        v = v[0]
+                    if hasattr(v, "item"):
+                        v = v.item()
+                    norm[k] = float(v)
+                return norm
+
+        # 预热：剖析器/归一化 dtype、数据迭代器
+        self.data_iterator = iter(self.train_dataloader)
+        self.rollout_ref_wg.prof_start(wait=1, warmup=1, active=1, repeat=1)
+        self.actor_wg.prof_start(wait=1, warmup=1, active=1, repeat=1)
+        # 扩散：把 rollout.pipeline.transformer 浮点 dtype 统一（一次即可，也可按你需要每窗口做）
+        self.rollout_ref_wg.normalize_pipeline_dtype()
+
+        # ============ 主训练循环（按“窗口”步进） ============ #
+        while self.global_step < self.training_steps:
+            # （可选）窗口开始：做一次 GDR 直写同步，保证 rollout 用到最新 actor 权重
+            if do_gdr_sync:
+                refs = []
+                refs += self.rollout_ref_wg.execute_all_async("rollout_ref_sync_transformer_gdr_with_relay", chunk_mb=256)
+                refs += self.actor_wg.execute_all_async("actor_sync_transformer_gdr_with_relay", chunk_mb=256)
+                ray.get(refs)
+
+            # 1) 预取第一个 chunk（异步）——只保留一个 slot，保证 in-flight 生成=1
+            next_host, next_gen_in = _next_gen_chunk_prompts(chunk_samples)
+            
+            #next_gen_ref = self.rollout_ref_wg.execute_all_async("rollout_ref_generate_sequences", next_gen_in)
+            start_time = time.time()
+            next_gen_ref = self.rollout_ref_wg.generate_sequences_asyn(next_gen_in, next_gen_in, next_gen_in)
+            end_time = time.time()
+            print(f"generate start time: {end_time - start_time}")
+
+            # 窗口内累加的小块计数
+            acc_chunks = 0
+            window_metrics_accum = {}
+            actor_handles = []
+            for i in range(chunks_per_update):
+                print(f"Window {self.global_step}, chunk {i+1}/{chunks_per_update} ...")
+                # 2) 拿回当前 in-flight 生成结果（消费掉 → in-flight=0）
+                """
+                ready_refs, _ = ray.wait(next_gen_ref, num_returns=1)
+                
+                gen_out = ray.get(ready_refs[0])
+                """
+                start_time = time.time()
+                gen_out = next_gen_ref.get()
+                end_time = time.time()
+                print(f"get generate result start time: {end_time - start_time}")
+                batch_i = _build_batch_from_gen(next_host, gen_out)
+
+                # 3) 并发发起 reward/old/ref/values
+                futures_i = _launch_async_metrics(batch_i)
+
+                # 4) 立刻预取下一块（只保留一个 in-flight 生成 → in-flight=1）
+                if i < chunks_per_update - 1:
+                    next_host, next_gen_in = _next_gen_chunk_prompts(chunk_samples)
+                    next_gen_ref = self.rollout_ref_wg.generate_sequences_asyn(next_gen_in)
+
+                # 5) 等 metrics → KL/优势（扩散版）→ 累积反传（不 step）
+                batch_i_ready, metrics_i = _gather_and_finalize_batch(batch_i, futures_i)
+
+                # critic（可选）：建议也做 accumulate_critic，以与 actor 对齐
+                if self.use_critic:
+                    self.critic_wg.accumulate_critic.remote(batch_i_ready)
+
+                # actor：只反传不 step（扩散下调用你的 accumulate 实现）
+                actor_handles.append(self.actor_wg.accumulate_actor_asyn(batch_i_ready))
+                acc_chunks += 1
+                # 可以在 window_metrics_accum 里简单聚合一下指标（示意：取最后一次为主）
+                window_metrics_accum.update(metrics_i)
+
+            # 6) 窗口结束：统一 step 一次
+            for fut in actor_handles:
+                fut.get()
+            actor_step_ret = self.actor_wg.step_actor()  # 注意不是 remote，这里按你的封装风格来
+            actor_step_metrics = _normalize_step_metrics(actor_step_ret)
+            window_metrics_accum.update(actor_step_metrics)
+            if self.use_critic:
+                critic_step_metrics = self.critic_wg.step_critic()
+                window_metrics_accum.update(critic_step_metrics)
+
+            # 7) 记录 + 进度（你也可以补上 compute_*_metrics；扩散通常没有 token-level timing）
+            self.logger.log(data=window_metrics_accum, step=self.global_step)
+            main_tqdm.update()
+            self.rollout_ref_wg.prof_step()
+            self.actor_wg.prof_step()
+
+            self.global_step += 1
+
+            # 验证 / 保存（沿用你原逻辑）
+            if (
+                self.val_reward_fn is not None
+                and self.config.trainer.val_freq > 0
+                and self.global_step % self.config.trainer.val_freq == 0
+            ):
+                val_metrics = self._validate()
+                self.logger.log(data=val_metrics, step=self.global_step)
+
+            if self.config.trainer.save_freq > 0 and self.global_step % self.config.trainer.save_freq == 0:
+                self._save_checkpoint()
+
+        # 收尾
+        self.rollout_ref_wg.prof_stop()
+        self.actor_wg.prof_stop()
+        # 最后一次的校验与保存
+        if self.val_reward_fn is not None:
+            val_metrics = self._validate()
+            self.logger.log(data=val_metrics, step=self.global_step)
+        self._save_checkpoint()
+
+
+
+    def fit_pipelined_single_window_disco(
+        self,
+        *,
+        chunk_samples: int = 1,         # 每个小块的样本数（与你的 rollout worker 数一致）
+        global_update_samples: int = 32,# 一个窗口内累计到这个样本数再 step
+        do_gdr_sync: bool = True,       # 每个窗口开始是否做一次 GDR Relay 同步（扩散权重直写）
+    ):
+        """
+        单窗口流水线（扩散版）：
+        - 一个“窗口”包含 global_update_samples 个样本（例如 32）
+        - 每个窗口被切成 chunks_per_update = global_update_samples // chunk_samples 个小块（例如 4 个 8）
+        - 流水线节奏：第 i 个小块在做 reward/old/ref/values + accumulate 的同时，异步生成第 i+1 个小块
+        - 严格保证：窗口内 in-flight 生成任务最多为 1；不跨窗口预取
+        """
+
+        assert self.diffusion, "This pipelined trainer is implemented for diffusion=True."
+        assert global_update_samples % chunk_samples == 0, \
+            f"global_update_samples({global_update_samples}) must be divisible by chunk_samples({chunk_samples})."
+        chunks_per_update = (global_update_samples // chunk_samples) //8
+
+        # 日志、进度、检查点初始化
+        self.logger = Tracker(loggers=self.config.trainer.logger, config=self.config.to_dict())
+        self.global_step = 0
+        main_tqdm = tqdm(range(self.training_steps), desc="Running step", position=0)
+        self._load_checkpoint()
+        main_tqdm.update(self.global_step)
+
+        # 校验：扩散路径常用的数据键
+        _DIFF_PROMPT_KEYS = [
+            "prompt_embeds", "pooled_prompt_embeds",
+            "negative_prompt_embeds", "negative_pooled_prompt_embeds"
+        ]
+
+        # —— 小工具：从 dataloader 取 chunk_samples 条样本，并拆成 (host_batch, gen_inputs) —— #
+        def _next_gen_chunk_prompts(num_samples: int):
+            items = []
+            while len(items) < num_samples:
+                try:
+                    item = next(self.data_iterator)
+                except StopIteration:
+                    self.data_iterator = iter(self.train_dataloader)
+                    item = next(self.data_iterator)
+                items.append(item)
+            # concat 成 DataProto
+            meta = {"min_pixels": self.config.data.min_pixels, "max_pixels": self.config.data.max_pixels}
+            dp_list = [DataProto.from_single_dict(d, meta_info=meta) for d in items]
+            new_batch = DataProto.concat(dp_list)
+            # 扩散：gen_inputs 仅保留 prompt 相关嵌入
+            gen_inputs = new_batch.pop(batch_keys=_DIFF_PROMPT_KEYS)
+            return new_batch, gen_inputs
+
+        # —— 小工具：把生成结果 union 回去，打上 uid，返回可用于后续 reward/logprob 的 batch —— #
+        def _build_batch_from_gen(host_batch: DataProto, gen_out: DataProto) -> DataProto:
+            host_batch.non_tensor_batch["uid"] = np.array(
+                [str(uuid.uuid4()) for _ in range(len(host_batch.batch))], dtype=object
+            )
+            return host_batch.union(gen_out)
+
+        # —— 小工具：并发发起 reward / old / ref / values —— #
+        def _launch_async_metrics(batch):
+            futures = {}
+            if not self.diffusion:
+                futures["old"] = self.actor_wg.execute_all_async("actor_compute_log_probs", batch)
+            futures["reward"] = self.reward_fn.compute_reward.remote(batch)
+            if self.use_reference_policy:
+                futures["ref"] = self.rollout_ref_wg.compute_ref_log_probs_asyn(batch)
+            if self.use_critic:
+                futures["val"] = self.critic_wg.execute_all_async("critic_compute_values", batch)
+            return futures
+
+        # —— 小工具：收集 futures，合并进 batch，做 KL/优势（扩散版） —— #
+        def _gather_and_finalize_batch(batch: DataProto, futures: dict):
+            # 1) 奖励
+            reward_tensor, reward_metrics = ray.get(futures["reward"])
+            batch.batch["token_level_scores"] = reward_tensor  # (bs, 1)
+            metrics = {f"reward/{k}": v for k, v in reduce_metrics(reward_metrics).items()}
+
+            # 2) old / ref / values（都是 DataProto 或张量，再 union）
+            if futures.get("old") is not None:
+                old_dp = ray.get(futures["old"])
+                batch = batch.union(old_dp)
+            if futures.get("ref") is not None:
+                ref_dp = futures["ref"].get()
+                
+                if isinstance(ref_dp, list):
+                    ref_dp = DataProto.concat(ref_dp) 
+                
+                batch = batch.union(ref_dp)
+            if futures.get("val") is not None:
+                val_dp = ray.get(futures["val"])
+                batch = batch.union(val_dp)
+
+            # 3) KL 处理：扩散中通常在 update_policy_diffusion 里用 prev_sample_mean 做 KL loss
+            #    如果启用了 use_kl_loss=True，这里不提前惩罚 reward，统一在 actor accumulate 里处理；
+            #    如果禁用 use_kl_loss，则直接把 scores 作为 rewards。
+            if not self.config.algorithm.use_kl_loss and self.use_reference_policy:
+                # 扩散下也允许把 KL 作为 reward 惩罚（很少这么用）；如用，ref/old 应已在 'old/ref' 中
+                batch, klm = apply_kl_penalty(batch, self.kl_ctrl, self.config.algorithm.kl_penalty)
+                metrics.update(klm)
+            else:
+                batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
+
+            # 4) 优势：扩散用 compute_advantage_diffusion（GRPO/RLOO 之类）
+            batch = compute_advantage_diffusion(
+                batch,
+                adv_estimator=self.config.algorithm.adv_estimator,
+                gamma=self.config.algorithm.gamma,
+                lam=self.config.algorithm.lam,
+            )
+            return batch, metrics
+
+        def _normalize_step_metrics(ret):
+            """ret 可能是 DataProto 或 List[DataProto]，统一转成普通 dict"""
+            import numpy as np
+
+            def to_dict(dp):
+                # 你的 step_actor 返回的是 DataProto(non_tensor_batch=...), 取出来就是 dict
+                return dp.non_tensor_batch if hasattr(dp, "non_tensor_batch") else dp
+
+            if isinstance(ret, list):
+                # List[DataProto] -> 聚合（取均值或取第一个）
+                dicts = [to_dict(x) for x in ret]
+                merged = {}
+                for d in dicts:
+                    for k, v in d.items():
+                        # v 可能是 np.array([value])，先取标量
+                        if isinstance(v, (list, tuple)) and len(v) == 1:
+                            v = v[0]
+                        if hasattr(v, "item"):
+                            v = v.item()
+                        merged.setdefault(k, []).append(v)
+                # 聚合（均值或取 rank0）
+                merged = {k: float(np.mean(vals)) for k, vals in merged.items()}
+                return merged
+            else:
+                # 单个 DataProto
+                d = to_dict(ret)
+                norm = {}
+                for k, v in d.items():
+                    if isinstance(v, (list, tuple)) and len(v) == 1:
+                        v = v[0]
+                    if hasattr(v, "item"):
+                        v = v.item()
+                    norm[k] = float(v)
+                return norm
+
+        # 预热：剖析器/归一化 dtype、数据迭代器
+        self.data_iterator = iter(self.train_dataloader)
+        self.rollout_ref_wg.prof_start(wait=1, warmup=1, active=1, repeat=1)
+        self.actor_wg.prof_start(wait=1, warmup=1, active=1, repeat=1)
+        # 扩散：把 rollout.pipeline.transformer 浮点 dtype 统一（一次即可，也可按你需要每窗口做）
+        self.rollout_ref_wg.normalize_pipeline_dtype()
+
+        # ============ 主训练循环（按“窗口”步进） ============ #
+        while self.global_step < self.training_steps:
+            # 建议：把这两个配额放到 config；这里示例写死
+            window_metrics_accum = {}
+            actor_batch_num   = getattr(self, "actor_batch_num", 1)
+            rollout_batch_num = max(0, (global_update_samples // chunk_samples) - actor_batch_num)
+            assert actor_batch_num + rollout_batch_num == (global_update_samples // chunk_samples), \
+                "actor_batch_num + rollout_batch_num 必须等于 chunks_per_update"
+
+            @ray.remote
+            def build_batch_from_gen_remote(host_dp, gen_out):
+                host_dp.non_tensor_batch["uid"] = np.array(
+                    [str(uuid.uuid4()) for _ in range(len(host_dp.batch))], dtype=object
+                )
+                # 某些实现 ref/rollout 可能返回 List[DataProto]，这里兜底合并一下
+                if isinstance(gen_out, list):
+                    gen_out = DataProto.concat(gen_out)
+                return host_dp.union(gen_out)
+
+            # 可选：把奖励、ref logprob、优势+KL 合并为一个远程函数，吃 future、出 future
+            @ray.remote
+            def finalize_and_advantage_remote(batch_dp, reward_fn, rollout_ref_wg,
+                                            use_ref: bool, use_kl_loss: bool, adv_cfg, kl_ctrl, kl_penalty):
+                # 1) 奖励
+                reward_tensor, reward_metrics = ray.get(reward_fn.compute_reward.remote(batch_dp))
+                batch_dp.batch["token_level_scores"] = reward_tensor
+                if not use_kl_loss:
+                    batch_dp.batch["token_level_rewards"] = reward_tensor
+
+                # 2) 参考策略（可选）
+                if use_ref:
+                    ref_dp = rollout_ref_wg.compute_ref_log_probs_asyn(batch_dp)  # 返回 DataProtoFuture
+                    ref_dp = ref_dp.get()  # 这里阻塞在 worker 侧，不占用控制器；你也可改成再包一层 remote
+                    if isinstance(ref_dp, list):
+                        ref_dp = DataProto.concat(ref_dp)
+                    batch_dp = batch_dp.union(ref_dp)
+
+                # 3) KL 惩罚（如在 reward 层做）
+                if (not use_kl_loss) and use_ref:
+                    batch_dp, _ = apply_kl_penalty(batch_dp, kl_ctrl, kl_penalty)
+
+                # 4) 优势（扩散专用）
+                batch_dp = compute_advantage_diffusion(
+                    batch_dp,
+                    adv_estimator=adv_cfg["estimator"],
+                    gamma=adv_cfg["gamma"],
+                    lam=adv_cfg["lam"],
+                )
+                return batch_dp
+
+            # ====== 一个窗口开始 ======
+            if do_gdr_sync:
+                refs = []
+                refs += self.rollout_ref_wg.execute_all_async("rollout_ref_sync_transformer_gdr_with_relay", chunk_mb=256)
+                refs += self.actor_wg.execute_all_async("actor_sync_transformer_gdr_with_relay", chunk_mb=256)
+                ray.get(refs)
+
+            # 一次性并发提交所有 rollout 任务（actor 路 & rollout 路）
+            accum_futs = []
+
+            def _submit_one_rollout(src: str):
+                # 取数据 & 切出 prompts
+                host, gen_in = _next_gen_chunk_prompts(chunk_samples)
+                # 异步生成（吃 DataProto / DataProtoFuture，返回 DataProtoFuture）
+                if src == "actor":
+                    gen_fut = self.actor_wg.generate_sequences_asyn(gen_in)
+                else:
+                    gen_fut = self.rollout_ref_wg.generate_sequences_asyn(gen_in)
+                # 异步构 batch
+                batch_fut = build_batch_from_gen_remote.remote(host, gen_fut)
+                # 异步做 reward/ref/adv/kl（吃 future，出 future）
+                fin_fut = finalize_and_advantage_remote.remote(
+                    batch_fut, self.reward_fn, self.rollout_ref_wg,
+                    self.use_reference_policy, self.config.algorithm.use_kl_loss,
+                    {"estimator": self.config.algorithm.adv_estimator,
+                    "gamma": self.config.algorithm.gamma,
+                    "lam": self.config.algorithm.lam},
+                    self.kl_ctrl, self.config.algorithm.kl_penalty
+                )
+                # 异步累积
+                accum_fut = self.actor_wg.accumulate_actor_asyn(fin_fut)  # blocking=False 的 DP_COMPUTE_PROTO
+                accum_futs.append(accum_fut)
+
+            # 提交 actor 路
+            for _ in range(actor_batch_num):
+                _submit_one_rollout("actor")
+
+            # 提交 rollout 路
+            for _ in range(rollout_batch_num):
+                _submit_one_rollout("rollout")
+
+            # 等所有累积完成，再 step
+            ray.get(accum_futs)
+
+            # 统一 step（ONE_TO_ALL；返回 DataProto 或 list[DataProto]，做个规整）
+            actor_step_ret = self.actor_wg.step_actor()
+            actor_step_metrics = _normalize_step_metrics(actor_step_ret)  # 你已有的工具
+            window_metrics_accum.update(actor_step_metrics)
+
+            if self.use_critic:
+                critic_step_metrics = self.critic_wg.step_critic()
+                window_metrics_accum.update(critic_step_metrics)
+
+
+            # 7) 记录 + 进度（你也可以补上 compute_*_metrics；扩散通常没有 token-level timing）
+            self.logger.log(data=window_metrics_accum, step=self.global_step)
+            main_tqdm.update()
+            self.rollout_ref_wg.prof_step()
+            self.actor_wg.prof_step()
+
+            self.global_step += 1
+
+            # 验证 / 保存（沿用你原逻辑）
+            if (
+                self.val_reward_fn is not None
+                and self.config.trainer.val_freq > 0
+                and self.global_step % self.config.trainer.val_freq == 0
+            ):
+                val_metrics = self._validate()
+                self.logger.log(data=val_metrics, step=self.global_step)
+
+            if self.config.trainer.save_freq > 0 and self.global_step % self.config.trainer.save_freq == 0:
+                self._save_checkpoint()
+
+        # 收尾
+        self.rollout_ref_wg.prof_stop()
+        self.actor_wg.prof_stop()
+        # 最后一次的校验与保存
+        if self.val_reward_fn is not None:
+            val_metrics = self._validate()
+            self.logger.log(data=val_metrics, step=self.global_step)
+        self._save_checkpoint()

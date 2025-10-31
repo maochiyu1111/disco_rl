@@ -277,6 +277,7 @@ class RayWorkerGroup(WorkerGroup):
                     "RAY_LOCAL_WORLD_SIZE": str(local_world_size),
                     "RAY_LOCAL_RANK": str(local_rank),
                 }
+                
                 if rank != 0:
                     env_vars["MASTER_ADDR"] = self._master_addr
                     env_vars["MASTER_PORT"] = self._master_port
@@ -375,6 +376,7 @@ class RayWorkerGroup(WorkerGroup):
         # then we will send each element in the list to the corresponding worker.
         # print(f"execute_all_async: method {method_name}({args}, {kwargs})")
         length = len(self._workers)
+        
         if all(isinstance(arg, list) for arg in args) and all(isinstance(kwarg, list) for kwarg in kwargs.values()):
             if all(len(arg) == length for arg in args) and all(len(kwarg) == length for kwarg in kwargs.values()):
                 # print(f"splitting args and kwargs into {length} shards")
@@ -382,6 +384,7 @@ class RayWorkerGroup(WorkerGroup):
                 for i in range(length):
                     sliced_args = tuple(arg[i] for arg in args)
                     sliced_kwargs = {k: v[i] for k, v in kwargs.items()}
+                    print(f"Workersss {i} calling {method_name} with args {sliced_args} and kwargs {sliced_kwargs}")
                     remote_call = getattr(self._workers[i], method_name)
                     result.append(remote_call.remote(*sliced_args, **sliced_kwargs))
                 return result
@@ -460,6 +463,7 @@ def create_colocated_worker_cls(class_dict: dict[str, RayClassWithInitArgs]):
     worker_cls = None
     for key, cls in class_dict.items():
         if worker_cls is None:
+            print(cls)
             worker_cls = cls.cls.__ray_actor_class__.__base__
         else:
             assert worker_cls == cls.cls.__ray_actor_class__.__base__, (
