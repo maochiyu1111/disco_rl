@@ -8,7 +8,7 @@ data:
   max_prompt_length: 2048
   max_response_length: 2048
   rollout_batch_size: 32  # equivalent to verl's data.train_batch_size
-  mini_rollout_batch_size: null  # equivalent to verl's data.gen_batch_size
+  mini_rollout_batch_size: 8  # equivalent to verl's data.gen_batch_size
   val_batch_size: 1
   format_prompt: ./examples/format_prompt/math.jinja
   override_chat_template: null
@@ -18,18 +18,27 @@ data:
   max_pixels: 4194304
   filter_overlong_prompts: false
   diffusion: true
-
+  data_json_path: /workspace/DanceGRPO/data/rl_embeddings/videos2caption.json
+  cfg: 0.0
+  
 algorithm:
   adv_estimator: grpo
   disable_kl: false
   use_kl_loss: true
   kl_penalty: flow_grpo
-
+  seed: 42
   kl_coef: 1.0e-2
   online_filtering: false  # dapo filter groups
   filter_key: overall
   filter_low: 0.01
   filter_high: 0.99
+  output_dir: ./outputs/wan2_1_t2v_1.3b_grpo
+  learning_rate: 1e-5
+  weight_decay: 0.0001
+  lr_scheduler: "constant_with_warmup"
+  lr_num_cycles: 1
+  lr_warmup_steps: 0
+  lr_power: 1.0
 
 worker:
   actor:
@@ -43,8 +52,13 @@ worker:
     kl_penalty: flow_grpo
     loss_avg_mode: seq
     guidance_scale: 4.5
+    gradient_accumulation_steps: 2
+    timestep_fraction: 0.6
     model:
       model_path: stabilityai/stable-diffusion-3.5-medium
+      pretrained_model_name_or_path: /workspace/DanceGRPO/data/HunyuanVideo
+      vae_model_path: /workspace/DanceGRPO/data/HunyuanVideo
+      model_type: "hunyuan_hf"
       enable_gradient_checkpointing: true
       trust_remote_code: false
       freeze_vision_tower: false
@@ -61,9 +75,16 @@ worker:
     offload:
       offload_params: false # true: more CPU memory; false: more GPU memory
       offload_optimizer: false  # true: more CPU memory; false: more GPU memory
+    disco: true
+
+    fsdp_sharding_strategy: "full"
+    master_weight_type: "fp32"  # {fp32, bf16}
+    use_cpu_offload: false
+    gradient_checkpointing: true
+    selective_checkpointing: 1.0
 
   rollout:
-    n: 2
+    n: 1
     temperature: 1.0
     top_p: 0.99
     gpu_memory_utilization: 0.6
@@ -77,12 +98,23 @@ worker:
     diffusion: true
     guidance_scale: 4.5
     resolution: 768
-    num_steps: 30
+    num_steps: 5
     kl_reward: 0.0
-    num_frames: 17
-    height: 256
-    width: 256
-
+    num_frames: 53
+    height: 352
+    width: 352
+    shift : 5
+    use_same_noise: true
+    use_group : true
+    eta : 0.25
+    fps : 8
+    num_generations : 8
+    vq_coef : 1.0
+    mq_coef : 0.0
+    bestofn : 2
+    sampling_steps : 20
+    offloading: True
+    
   ref:
     ulysses_size: 1
     diffusion: true
@@ -100,6 +132,7 @@ worker:
     reward_type: batch
     reward_function: ./examples/reward_function/diffusion.py:compute_score
     diffusion: true
+    use_videoalign: true
 
 trainer:
   total_epochs: 1
@@ -120,3 +153,9 @@ trainer:
   save_checkpoint_path: null
   load_checkpoint_path: null
   diffusion: true
+  disaggregate: false
+  pipelined_micro_batch: false
+  train_batch_size: 16
+  dataloader_num_workers: 8 
+  max_train_steps: 202
+  checkpointing_steps: 20

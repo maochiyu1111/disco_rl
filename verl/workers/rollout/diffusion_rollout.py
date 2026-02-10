@@ -17,6 +17,7 @@
 import os
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Union
+from torch.cuda.amp import autocast
 
 import numpy as np
 import torch
@@ -41,6 +42,7 @@ class StableDiffusionRollout(BaseRollout):
         self,
         model_path: str,
         config: RolloutConfig,
+        para_type = None,
     ):
         """A diffusion rollout based on SD3.5
 
@@ -59,7 +61,7 @@ class StableDiffusionRollout(BaseRollout):
             raise ValueError("max_num_batched_tokens should be greater than prompt_length + response_length.")
         self.pipeline = StableDiffusion3Pipeline.from_pretrained(
             model_path,
-            torch_dtype=torch.bfloat16,
+            torch_dtype=para_type if para_type is not None else torch.bfloat16,
             device_map="balanced",
         )
         # freeze parameters of models to save more memory
@@ -200,7 +202,8 @@ class WanRollout(BaseRollout):
         if isinstance(self.pipeline, WanTransformer3DModel):
             print("Using WanTransformer3DModel for rollout generation.")
         """
-        with torch.no_grad():
+
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             videos, latents, log_probs, kls = wan_pipeline_with_logprob(
                 self.pipeline,
                 prompt_embeds=prompt_embeds,
@@ -213,7 +216,6 @@ class WanRollout(BaseRollout):
                 width=self.config.width, 
                 num_frames=self.config.num_frames,
         )
-            
         latents = torch.stack(
             latents, dim=1
         )  # (batch_size, num_steps + 1, 16, 96, 96)

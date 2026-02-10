@@ -60,6 +60,17 @@ class RolloutConfig:
     bs_vllm: int = -1
     use_cached_embeds: bool = False
     open_ended_reward: bool = False
+    use_same_noise: bool = True
+    use_group: bool = True
+    num_generations: int = 24
+    eta: float = 0.25
+    fps: int = 8
+    vq_coef: float = 1.0
+    mq_coef: float = 0.0
+    bestofn: int = 8
+    shift : int = 5
+    sampling_steps : int = 20
+    offloading: bool = False
 
     def to_dict(self):
         return asdict(self)

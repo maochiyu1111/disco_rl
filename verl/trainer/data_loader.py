@@ -58,12 +58,12 @@ def create_dataloader(config: DataConfig, tokenizer: PreTrainedTokenizer, proces
         train_batch_size = config.mini_rollout_batch_size
     else:
         train_batch_size = config.rollout_batch_size
-
+    print("num workers:", config.num_workers)
     train_dataloader = StatefulDataLoader(
         dataset=train_dataset,
         batch_size=train_batch_size,
         sampler=sampler,
-        num_workers=config.num_workers,
+        num_workers=16,
         collate_fn=collate_fn,
         pin_memory=False,
         drop_last=True,

@@ -30,6 +30,7 @@ class RewardConfig:
     # below are auto keys
     reward_function_name: Optional[str] = field(default=None, init=False)
     diffusion: bool = False
+    use_videoalign: bool = False
 
     def post_init(self):
         if self.reward_function is not None:  # support custom reward function, e.g., ./math.py:main

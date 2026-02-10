@@ -23,13 +23,28 @@ from typing import Optional, Tuple
 from ..workers.config import WorkerConfig
 
 
+def _abspath_if_exists(path: Optional[str], what: str) -> Optional[str]:
+    """If path exists, return normalize absolute path; else warn and return None."""
+    if path is None:
+        return None
+    if os.path.exists(path):
+        return os.path.abspath(path)
+    print(f"{what} {path} not found.")
+    return None
+
+
 def recursive_post_init(dataclass_obj):
+    """
+    Recommended order: children first, then parent.
+    This ensures parent post_init sees normalized/validated child configs.
+    """
+    for attr in fields(dataclass_obj):
+        v = getattr(dataclass_obj, attr.name)
+        if is_dataclass(v):
+            recursive_post_init(v)
+
     if hasattr(dataclass_obj, "post_init"):
         dataclass_obj.post_init()
-
-    for attr in fields(dataclass_obj):
-        if is_dataclass(getattr(dataclass_obj, attr.name)):
-            recursive_post_init(getattr(dataclass_obj, attr.name))
 
 
 @dataclass
@@ -60,31 +75,41 @@ class DataConfig:
     is_omni: bool = False
     audio_max_length: int = 10000
     num_workers: int = 8
+    data_json_path: str = "/workspace/DanceGRPO/data/rl_embeddings/videos2caption.json"
+    cfg: float = 0.0
+
+
+    # ===== Added for your new YAML =====
+    data_json_path: Optional[str] = None
+    # some diffusion pipelines use a single scalar timestep / time-condition knob
+    t: Optional[float] = None
+    # classifier-free guidance (cfg) scalar at data-level (if your pipeline reads it from data)
+    cfg: Optional[float] = None
 
     def post_init(self):
-        if self.image_dir is not None:
-            if os.path.exists(self.image_dir):  # ray job uses absolute path
-                self.image_dir = os.path.abspath(self.image_dir)
-            else:
-                print(f"Image directory {self.image_dir} not found.")
-                self.image_dir = None
+        # Normalize important local paths (Ray job uses absolute paths frequently)
+        self.image_dir = _abspath_if_exists(self.image_dir, "Image directory")
+        self.video_dir = _abspath_if_exists(self.video_dir, "Video directory")
+        self.cache_dir = _abspath_if_exists(self.cache_dir, "Cache directory")
+        self.format_prompt = _abspath_if_exists(self.format_prompt, "Format prompt file")
+        self.data_json_path = _abspath_if_exists(self.data_json_path, "Data json file")
 
-        if self.format_prompt is not None:
-            if os.path.exists(self.format_prompt):  # ray job uses absolute path
-                self.format_prompt = os.path.abspath(self.format_prompt)
-            else:
-                print(f"Format prompt file {self.format_prompt} not found.")
-                self.format_prompt = None
+        # train_files / val_files may be remote patterns; only abspath if they exist locally
+        if self.train_files and os.path.exists(self.train_files):
+            self.train_files = os.path.abspath(self.train_files)
+        if self.val_files and os.path.exists(self.val_files):
+            self.val_files = os.path.abspath(self.val_files)
 
 
 @dataclass
 class AlgorithmConfig:
     gamma: float = 1.0
-    """discount factor for ppo gae advantage estimator"""
+    """discount factor for ppo/gae advantage estimator"""
     lam: float = 1.0
-    """lambda value for ppo gae advantage estimator"""
+    """lambda value for ppo/gae advantage estimator"""
     adv_estimator: str = "grpo"
     """advantage estimator, support `gae`, `grpo`, `reinforce_plus_plus`, `remax`, `rloo`"""
+
     disable_kl: bool = False
     """disable reference model"""
     use_kl_loss: bool = False
@@ -108,6 +133,22 @@ class AlgorithmConfig:
     filter_high: float = 0.99
     """filter out high reward samples if online filtering"""
 
+    # ===== Added for your new YAML =====
+    seed: int = 1
+    output_dir: Optional[str] = None
+
+    learning_rate: Optional[float] = None
+    weight_decay: Optional[float] = None
+    lr_scheduler: Optional[str] = None
+    lr_num_cycles: int = 1
+    lr_warmup_steps: int = 0
+    lr_power: float = 1.0
+
+    def post_init(self):
+        if self.output_dir is not None:
+            # allow non-existing output_dir; still normalize to abs for consistency
+            self.output_dir = os.path.abspath(self.output_dir)
+
 
 @dataclass
 class TrainerConfig:
@@ -115,16 +156,19 @@ class TrainerConfig:
     """total epochs for training"""
     max_steps: Optional[int] = None
     """max steps for training, if specified, total_epochs is ignored"""
+
     project_name: str = "easy_r1"
     """project name for logger"""
     experiment_name: str = "demo"
     """experiment name for logger"""
-    logger: Tuple[str] = ("console", "wandb")
+    logger: Tuple[str, ...] = ("console", "wandb")
     """logger type, support `console`, `mlflow`, `swanlab`, `tensorboard`, `wandb`"""
+
     nnodes: int = 1
     """number of nodes for training"""
     n_gpus_per_node: int = 8
     """number of gpus per node for training"""
+
     max_try_make_batch: int = 20
     """max number of generations for online filtering, -1 means no limit"""
     critic_warmup: int = 0
@@ -147,20 +191,34 @@ class TrainerConfig:
     """save checkpoint path, if not specified, use `checkpoints/project_name/experiment_name`"""
     load_checkpoint_path: Optional[str] = None
     """load checkpoint path"""
+
     diffusion: bool = False
     """whether to use diffusion trainer"""
+    disaggregate: bool = False
+    pipelined_micro_batch: bool = False
+    """whether to use pipelined micro batch training"""
     nnodes_slow: int = 1
     """number of slow nodes for training"""
     nnodes_fast: int = 1
     """number of fast nodes for training"""
 
+    # ===== Added for your new YAML =====
+    train_batch_size: Optional[int] = None
+    dataloader_num_workers: int = 8
+    max_train_steps: Optional[int] = None
+    checkpointing_steps: Optional[int] = None
+
     def post_init(self):
+        # align naming: if user supplies max_train_steps, use it as max_steps unless max_steps explicitly set
+        if self.max_steps is None and self.max_train_steps is not None:
+            self.max_steps = self.max_train_steps
+
         if self.save_checkpoint_path is None:
             self.save_checkpoint_path = os.path.join("checkpoints", self.project_name, self.experiment_name)
 
-        self.save_checkpoint_path = os.path.abspath(self.save_checkpoint_path)  # ray job uses absolute path
+        self.save_checkpoint_path = os.path.abspath(self.save_checkpoint_path)
         if self.load_checkpoint_path is not None:
-            if os.path.exists(self.load_checkpoint_path):  # ray job uses absolute path
+            if os.path.exists(self.load_checkpoint_path):
                 self.load_checkpoint_path = os.path.abspath(self.load_checkpoint_path)
             else:
                 print(f"Model checkpoint {self.load_checkpoint_path} not found.")
@@ -175,13 +233,22 @@ class PPOConfig:
     trainer: TrainerConfig = field(default_factory=TrainerConfig)
 
     def post_init(self):
+        # Sync rollout lengths
         self.worker.rollout.prompt_length = self.data.max_prompt_length
         self.worker.rollout.response_length = self.data.max_response_length
         self.worker.rollout.trust_remote_code = self.worker.actor.model.trust_remote_code
+
+        # Sync KL related knobs to actor
         self.worker.actor.disable_kl = self.algorithm.disable_kl
         self.worker.actor.use_kl_loss = self.algorithm.use_kl_loss
         self.worker.actor.kl_penalty = self.algorithm.kl_penalty
         self.worker.actor.kl_coef = self.algorithm.kl_coef
+
+        # If user provided algorithm.output_dir and trainer.save_checkpoint_path is default, reuse output_dir
+        if self.algorithm.output_dir is not None:
+            default_ckpt = os.path.abspath(os.path.join("checkpoints", self.trainer.project_name, self.trainer.experiment_name))
+            if self.trainer.save_checkpoint_path == default_ckpt:
+                self.trainer.save_checkpoint_path = os.path.abspath(self.algorithm.output_dir)
 
     def deep_post_init(self):
         recursive_post_init(self)

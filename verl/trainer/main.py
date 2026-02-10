@@ -17,91 +17,106 @@ import json
 import wandb
 import ray
 from omegaconf import OmegaConf
-
+from torch.utils.data import DataLoader
 from ..single_controller.ray import RayWorkerGroup
-from ..utils.tokenizer import get_processor, get_tokenizer
 from ..workers.fsdp_workers import FSDPWorker
 from ..workers.reward import BatchFunctionRewardManager, SequentialFunctionRewardManager
 from .config import PPOConfig
-from .data_loader import create_dataloader
+#from .data_loader import create_dataloader
 from .ray_trainer import RayPPOTrainer, ResourcePoolManager, Role
-
-
+from fastvideo.dataset.latent_rl_datasets import LatentDataset, latent_collate_function
+from fastvideo.utils.communications import sp_parallel_dataloader_wrapper, broadcast
 # please make sure main_task is not scheduled on head
 @ray.remote(num_cpus=1)
 class Runner:
     """A runner for RL training."""
 
     def run(self, config: PPOConfig):
-        # print config
-        print(json.dumps(config.to_dict(), indent=2))
-
-        # instantiate tokenizer
-        tokenizer = get_tokenizer(
-            config.worker.actor.model.model_path,
-            override_chat_template=config.data.override_chat_template,
-            trust_remote_code=config.worker.actor.model.trust_remote_code,
-            use_fast=True,
-            diffusion=config.trainer.diffusion,
-        )
-        processor = get_processor(
-            config.worker.actor.model.model_path,
-            override_chat_template=config.data.override_chat_template,
-            trust_remote_code=config.worker.actor.model.trust_remote_code,
-            use_fast=True,
-            num_video_frames=config.worker.rollout.num_video_frames,
-            diffusion=config.trainer.diffusion,
-        )
+        
 
         # define worker classes
         ray_worker_group_cls = RayWorkerGroup
-        role_worker_mapping = {
-            Role.RolloutRef: ray.remote(FSDPWorker),
-            Role.Actor: ray.remote(FSDPWorker),
+        if config.trainer.disaggregate:
+
+            role_worker_mapping = {
+                Role.RolloutRef: ray.remote(FSDPWorker),
+                Role.Actor: ray.remote(FSDPWorker),
+                Role.Critic: ray.remote(FSDPWorker),
+            }
+            #global_pool_id = "global_pool"
+            
+            resource_pool_spec = {
+                #global_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
+                "pool_fast": [config.trainer.n_gpus_per_node] * config.trainer.nnodes_fast,
+                "pool_slow": [config.trainer.n_gpus_per_node] * config.trainer.nnodes_slow,
+            }
+            mapping = {
+                Role.RolloutRef: "pool_fast",
+                Role.Critic: "pool_slow",
+                Role.Actor: "pool_slow",
+            }
+        else:
+            role_worker_mapping = {
+            Role.ActorRolloutRef: ray.remote(FSDPWorker),
             Role.Critic: ray.remote(FSDPWorker),
-        }
-        #global_pool_id = "global_pool"
-        resource_pool_spec = {
-            #global_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
-            "pool_fast": [config.trainer.n_gpus_per_node] * config.trainer.nnodes_fast,
-            "pool_slow": [config.trainer.n_gpus_per_node] * config.trainer.nnodes_slow,
-        }
-        mapping = {
-            Role.RolloutRef: "pool_fast",
-            Role.Critic: "pool_slow",
-            Role.Actor: "pool_slow",
-        }
+            }
+            global_pool_id = "global_pool"
+            resource_pool_spec = {
+                global_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
+            }
+            mapping = {
+                Role.ActorRolloutRef: global_pool_id,
+                Role.Critic: global_pool_id,
+            }
+
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=mapping)
 
-        if config.worker.reward.reward_type == "sequential":
-            RewardManager = SequentialFunctionRewardManager
-        elif config.worker.reward.reward_type == "batch":
-            RewardManager = BatchFunctionRewardManager
-        else:
-            raise NotImplementedError(f"Unknown reward type {config.worker.reward.reward_type}.")
-
+        
+        
+        if config.worker.actor.disco:
+            assert not config.trainer.pipelined_micro_batch, "disco and pipelined_micro_batch cannot be both true."
+        if config.trainer.pipelined_micro_batch:
+            assert not config.worker.actor.disco, "disco and pipelined_micro_batch cannot be both true."
+        """
         RemoteRewardManager = ray.remote(RewardManager).options(num_cpus=config.worker.reward.num_cpus)
         reward_fn = RemoteRewardManager.remote(config.worker.reward, tokenizer)
         val_reward_fn = RemoteRewardManager.remote(config.worker.reward, tokenizer)
-
-        train_dataloader, val_dataloader = create_dataloader(config.data, tokenizer, processor)
+        """
+        train_dataset = LatentDataset(config.data.data_json_path, config.data.t, config.data.cfg)
+        train_dataloader = DataLoader(
+            train_dataset,
+            shuffle=True,  # 单机用 DataLoader 自带 shuffle 即可
+            collate_fn=latent_collate_function,
+            pin_memory=True,
+            batch_size=config.trainer.train_batch_size,
+            num_workers=config.trainer.dataloader_num_workers,
+            drop_last=True,   # 单机其实可 True/False 都行；想对齐训练步数就 True
+        )
 
         trainer = RayPPOTrainer(
             config=config,
-            tokenizer=tokenizer,
-            processor=processor,
+            tokenizer=None,
+            processor=None,
             train_dataloader=train_dataloader,
-            val_dataloader=val_dataloader,
+            val_dataloader = None,
             role_worker_mapping=role_worker_mapping,
             resource_pool_manager=resource_pool_manager,
             ray_worker_group_cls=ray_worker_group_cls,
-            reward_fn=reward_fn,
-            val_reward_fn=val_reward_fn,
+            reward_fn=None,
+            val_reward_fn=None,
         )
-        trainer.init_workers()
-        trainer.fit_pipelined_single_window_disco()
-        #trainer.fit()
+        if config.trainer.disaggregate:
+            trainer.init_workers_dis()
+            if config.worker.actor.disco or config.trainer.pipelined_micro_batch:
+                trainer.fit_disco_pipelined()
+            else:
+                trainer.fit_dis()   
+        else:
+            trainer.init_workers()
+            trainer.fit()
 
+          
+        
 
 def main():
 
@@ -127,6 +142,7 @@ def main():
                 "TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
                 "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False",
                 "PYTHONUNBUFFERED": "1",
+               
             }
         }
         ray.init(runtime_env=runtime_env)

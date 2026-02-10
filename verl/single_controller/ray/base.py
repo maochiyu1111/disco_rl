@@ -384,7 +384,7 @@ class RayWorkerGroup(WorkerGroup):
                 for i in range(length):
                     sliced_args = tuple(arg[i] for arg in args)
                     sliced_kwargs = {k: v[i] for k, v in kwargs.items()}
-                    print(f"Workersss {i} calling {method_name} with args {sliced_args} and kwargs {sliced_kwargs}")
+                    
                     remote_call = getattr(self._workers[i], method_name)
                     result.append(remote_call.remote(*sliced_args, **sliced_kwargs))
                 return result

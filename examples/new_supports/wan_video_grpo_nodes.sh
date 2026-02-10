@@ -3,7 +3,7 @@ set -x
 
 export PYTHONUNBUFFERED=1
 export ENABLE_PROFILER=0
-export MODEL_PATH=/workspace/Long-RL1/Wan-AI/Wan2.1-T2V-1.3B-Diffusers
+
 
 
 ray job submit --address="192.158.0.17:6379" \

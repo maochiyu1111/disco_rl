@@ -19,7 +19,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from functools import partial
 from typing import Callable, Dict, List, Optional, Tuple, TypedDict
-
+import time
 import torch
 from transformers import PreTrainedTokenizer
 
@@ -112,6 +112,7 @@ class BatchFunctionRewardManager(FunctionRewardManager):
     reward_fn: BatchRewardFunction
 
     def compute_reward(self, data) -> Tuple[torch.Tensor, Dict[str, List[float]]]:
+        start_time = time.time()
         if hasattr(data, "get"):
             data = data.get()
         if self.diffusion:
@@ -141,6 +142,7 @@ class BatchFunctionRewardManager(FunctionRewardManager):
                 reward_tensor[i, 0] = score["overall"]
                 for key, value in score.items():
                     reward_metrics[key].append(value)
+            print(f"Reward computation took {time.time() - start_time:.2f} seconds")
             return reward_tensor, reward_metrics
 
         else:
@@ -168,4 +170,5 @@ class BatchFunctionRewardManager(FunctionRewardManager):
                 for key, value in score.items():
                     reward_metrics[key].append(value)
 
+            print(f"Reward computation took {time.time() - start_time:.2f} seconds")    
             return reward_tensor, reward_metrics

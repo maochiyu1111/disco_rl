@@ -28,6 +28,9 @@ class ModelConfig:
     enable_gradient_checkpointing: bool = True
     trust_remote_code: bool = True
     freeze_vision_tower: bool = False
+    pretrained_model_name_or_path: Optional[str] = None
+    vae_model_path: Optional[str] = None
+    model_type: str = "hunyuan_hf"  
 
     def post_init(self):
         if self.tokenizer_path is None:
@@ -98,6 +101,8 @@ class ActorConfig:
     """use padding-free training"""
     ulysses_size: int = 1
     """ulysses sequence parallel size"""
+    disco: bool = False
+    """whether to use disco training"""
     use_torch_compile: bool = True
     model: ModelConfig = field(default_factory=ModelConfig)
     optim: OptimConfig = field(default_factory=OptimConfig)
@@ -114,6 +119,15 @@ class ActorConfig:
     guidance_scale: float = 4.5
     scheduler: str = ""
     cached_embeds_dir: str = ""
+    guidance_scale: float = 4.5
+    gradient_accumulation_steps: int = 4
+    timestep_fraction: float = 0.6
+    fsdp_sharding_strategy: str = "full"
+    master_weight_type: str = "fp32"  # {fp32, bf16}
+    use_cpu_offload: bool = False
+    gradient_checkpointing: bool = False
+    selective_checkpointing: Optional[str] = None
+
 
 @dataclass
 class RefConfig:
